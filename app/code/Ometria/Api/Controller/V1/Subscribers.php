@@ -39,7 +39,7 @@ class Subscribers extends Base
 	            return true;
 	        case \Magento\Newsletter\Model\Subscriber::STATUS_UNSUBSCRIBED:
 	            return false;	  
-	        default;
+	        default:
 	            return null;          
 	    }
 	}
@@ -129,7 +129,7 @@ class Subscribers extends Base
     {
         switch($attribute)
         {
-            case 'updated_at';
+            case 'updated_at':
                 return 'change_status_at';
             default:
                 return $attribute;
