@@ -16,10 +16,14 @@ use Ometria\Api\Helper\Format\V1\Products as Helper;
 use Ometria\Api\Model\ResourceModel\Product as ProductResource;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Store\Model\ScopeInterface;
+use Psr\Log\LoggerInterface;
 
 class Products extends Base
 {
     const PRODUCT_TYPE_IDX = 'magento_product_type';
+
+    /** Request param set by callers that can handle a per-product error in place of a product */
+    const PARAM_ITEM_ERRORS = 'item_errors';
 
     protected $resultJsonFactory;
     protected $apiHelperServiceFilterable;
@@ -75,6 +79,15 @@ class Products extends Base
     protected $childParentGroupedProductIds = [];
     protected $context;
 
+    /** @var LoggerInterface */
+    private $logger;
+
+    /**
+     * Error messages of the products that failed, keyed by product ID
+     * @var string[]
+     */
+    private $productErrors = [];
+
     public function __construct(
 		\Magento\Framework\App\Action\Context $context,
 		\Magento\Framework\Controller\Result\JsonFactory $resultJsonFactory,
@@ -98,7 +111,8 @@ class Products extends Base
         HttpContext $httpContext,
         AppEmulation $appEmulation,
         ProductResource $productResource,
-        ScopeConfigInterface $scopeConfig
+        ScopeConfigInterface $scopeConfig,
+        LoggerInterface $logger
 	) {
 		parent::__construct($context);
 		$this->searchCriteriaBuilder      = $searchCriteriaBuilder;
@@ -124,6 +138,7 @@ class Products extends Base
         $this->appEmulation               = $appEmulation;
         $this->productResource            = $productResource;
         $this->scopeConfig = $scopeConfig;
+        $this->logger = $logger;
 	}
 
     public function execute()
@@ -184,7 +199,8 @@ class Products extends Base
         return $this->apiHelperServiceFilterable->processList(
             $collection,
             ProductInterface::class,
-            $this->getRequest()->getParam('product_image', 'image')
+            $this->getRequest()->getParam('product_image', 'image'),
+            $this->getItemErrorCallback()
         );
     }
 
@@ -209,17 +225,93 @@ class Products extends Base
             try {
                 $items = $this->addStoreListingToItems($items, $this->resourceConnection);
             } catch (\Exception $e) {
-                // pass
+                // Return the products without listings
+                $this->logger->warning(
+                    'Ometria products API: store listings omitted',
+                    ['exception' => $e, 'trace' => (string) $e]
+                );
             }
         }
 
         $this->prepareChildParentRelationships($items);
 
-        $items = array_map(function ($item){
-            return $this->serializeItem($item);
-        }, $items);
+        $data = [];
+        foreach ($items as $item) {
+            $productId = $this->getArrayKey($item, 'id');
 
-        return array_values($items);
+            if (!$this->hasProductError($productId)) {
+                try {
+                    $data[] = $this->serializeItem($item);
+                    continue;
+                } catch (\Throwable $e) {
+                    $this->handleProductError($productId, $e);
+                }
+            }
+
+            // Keep a failed product in the response, so the page size is unchanged and the caller can see the error
+            $data[] = [
+                'id' => strval($productId),
+                'error' => $this->productErrors[$productId]
+            ];
+        }
+
+        return $data;
+    }
+
+    /**
+     * Log a product failure, then either record it so an error is returned in place of the product, or rethrow it
+     * so the whole response fails.
+     *
+     * @param $productId
+     * @param \Throwable $e
+     * @throws \Throwable
+     */
+    private function handleProductError($productId, \Throwable $e)
+    {
+        $this->logger->error(
+            'Ometria products API: product failed',
+            // Magento's log formatter omits stack traces, so add the trace and any previous exceptions as text
+            ['product_id' => $productId, 'exception' => $e, 'trace' => (string) $e]
+        );
+
+        if (!$this->allowItemErrors()) {
+            throw $e;
+        }
+
+        // Same format as the whole response error in \Ometria\Api\Plugin\BaseController
+        $this->productErrors[$productId] = get_class($e) . ' code ' . $e->getCode() .
+            ' in ' . basename($e->getFile()) . ' line ' . $e->getLine();
+    }
+
+    /**
+     * Calls without IDs only list product IDs, so an error in place of a product is always safe. Calls with IDs
+     * ingest the products, so the caller must opt in or it would treat the error as an almost empty product.
+     *
+     * @return bool
+     */
+    private function allowItemErrors()
+    {
+        return !$this->_request->getParam('ids')
+            || $this->_request->getParam(self::PARAM_ITEM_ERRORS) === 'true';
+    }
+
+    /**
+     * @param $productId
+     * @return bool
+     */
+    private function hasProductError($productId)
+    {
+        return isset($this->productErrors[$productId]);
+    }
+
+    /**
+     * @return callable
+     */
+    private function getItemErrorCallback()
+    {
+        return function ($productId, \Throwable $e) {
+            $this->handleProductError($productId, $e);
+        };
     }
 
 	protected function getArrayKey($array, $key)
@@ -387,6 +479,10 @@ class Products extends Base
         $all_product_ids = array();
 
         foreach ($items as $item) {
+            if ($this->hasProductError($item['id'])) {
+                continue;
+            }
+
             $all_product_ids[] = $item['id'];
             foreach ($item['store_ids'] as $store_id) {
                 $all_store_ids[$store_id] = $store_id;
@@ -425,7 +521,8 @@ class Products extends Base
         $items = $this->apiHelperServiceFilterable->processList(
             $collection,
             'Magento\Catalog\Api\Data\ProductInterface',
-            $this->getRequest()->getParam('product_image', 'image')
+            $this->getRequest()->getParam('product_image', 'image'),
+            $this->getItemErrorCallback()
         );
 
         $baseCurrency = $store->getBaseCurrency()->getCode();
@@ -433,20 +530,28 @@ class Products extends Base
 
         foreach ($items as $item) {
             $id = $item['id'];
-            $url = $this->storeUrlHelper->getStoreUrlByProductIdAndStoreId($id, $storeId);
-            $tmp = array(
-                'store_id' => $storeId,
-                'title' => $item['name'],
-                'url' => $url,
-                'store_currency' => $storeCurrency,
-                'visibility' => $item['visibility'],
-                'status' => $item['status'],
-                'image_url' => $item['image_url']
-            );
+            if ($this->hasProductError($id)) {
+                continue;
+            }
 
-            $tmp = $this->appendPricing($id, $tmp, $storeId, $baseCurrency, $storeCurrency);
+            try {
+                $url = $this->storeUrlHelper->getStoreUrlByProductIdAndStoreId($id, $storeId);
+                $tmp = array(
+                    'store_id' => $storeId,
+                    'title' => $item['name'],
+                    'url' => $url,
+                    'store_currency' => $storeCurrency,
+                    'visibility' => $item['visibility'],
+                    'status' => $item['status'],
+                    'image_url' => $item['image_url']
+                );
 
-            $storeListings[$id][$storeId] = $tmp;
+                $tmp = $this->appendPricing($id, $tmp, $storeId, $baseCurrency, $storeCurrency);
+
+                $storeListings[$id][$storeId] = $tmp;
+            } catch (\Throwable $e) {
+                $this->handleProductError($id, $e);
+            }
         }
 
         return $storeListings;
@@ -552,35 +657,39 @@ class Products extends Base
         $beforeCurrency = $this->httpContext->getValue(HttpContext::CONTEXT_CURRENCY);
         $this->httpContext->setValue(HttpContext::CONTEXT_CURRENCY, $storeCurrency, null);
 
-        $product = $this->productRepository->getById($productId, false, $storeId);
+        try {
+            $product = $this->productRepository->getById($productId, false, $storeId);
 
-        // Emulate store as required to ensure Magento internals use correct store currency
-        $this->appEmulation->startEnvironmentEmulation(
-            $product->getStoreId(),
-            AppArea::AREA_FRONTEND,
-            true
-        );
+            // Emulate store as required to ensure Magento internals use correct store currency
+            $this->appEmulation->startEnvironmentEmulation(
+                $product->getStoreId(),
+                AppArea::AREA_FRONTEND,
+                true
+            );
 
-        $price = $product->getPriceInfo()->getPrice($priceCode)->getValue();
+            $price = $product->getPriceInfo()->getPrice($priceCode)->getValue();
 
-        // Final price is already converted so skip it here
-        if ($priceCode != FinalPrice::PRICE_CODE && $storeCurrency && $baseCurrency) {
-            try {
-                $price = $this->directoryHelper->currencyConvert(
-                    $price,
-                    $baseCurrency,
-                    $storeCurrency
-                );
-            } catch (\Exception $e) {
-                // Allow the "undefined rate" exception and return the price as is if no rate has been setup.
+            // Final price is already converted so skip it here
+            if ($priceCode != FinalPrice::PRICE_CODE && $storeCurrency && $baseCurrency) {
+                try {
+                    $price = $this->directoryHelper->currencyConvert(
+                        $price,
+                        $baseCurrency,
+                        $storeCurrency
+                    );
+                } catch (\Exception $e) {
+                    // Allow the "undefined rate" exception and return the price as is if no rate has been setup.
+                }
             }
+        } finally {
+            // Always clean up, so a failing product can't affect the products after it
+
+            // Stop emulating store
+            $this->appEmulation->stopEnvironmentEmulation();
+
+            // Reset HTTP currency value to before value
+            $this->httpContext->setValue(HttpContext::CONTEXT_CURRENCY, $beforeCurrency, $beforeCurrency);
         }
-
-        // Stop emulating store
-        $this->appEmulation->stopEnvironmentEmulation();
-
-        // Reset HTTP currency value to before value
-        $this->httpContext->setValue(HttpContext::CONTEXT_CURRENCY, $beforeCurrency, $beforeCurrency);
 
         return $price;
     }

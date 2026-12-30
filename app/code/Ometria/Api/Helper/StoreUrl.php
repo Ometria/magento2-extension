@@ -15,12 +15,16 @@ class StoreUrl
     {
         $urls = [];
         $originalStore = $this->storeManager->getStore();
-        foreach($this->storeManager->getStores() as $store)
-        {
-            $this->storeManager->setCurrentStore($store);
-            $urls[$store->getId()] = $product->getProductUrl();
+        try {
+            foreach($this->storeManager->getStores() as $store)
+            {
+                $this->storeManager->setCurrentStore($store);
+                $urls[$store->getId()] = $product->getProductUrl();
+            }
+        } finally {
+            // Always restore the store, so a failing product can't affect the products after it
+            $this->storeManager->setCurrentStore($originalStore);
         }
-        $this->storeManager->setCurrentStore($originalStore);
         $this->urlsByProductId[$product->getId()] = $urls;
     }
     

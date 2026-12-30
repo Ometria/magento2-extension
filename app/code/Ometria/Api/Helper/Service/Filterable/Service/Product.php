@@ -36,34 +36,62 @@ class Product extends \Ometria\Api\Helper\Service\Filterable\Service
         return parent::__construct($searchCriteria, $helperOmetriaApiFilter, $dataObjectProcessor);
     }
 
-    public function processList($list, $serialize_as, $imageId = 'image')
+    /**
+     * @param $list
+     * @param $serialize_as
+     * @param string $imageId
+     * @param callable|null $onItemError Called with (product ID, \Throwable) when an item fails. Unless it throws,
+     *                                   the failed item is returned with its ID only. Without it, exceptions propagate.
+     * @return array
+     */
+    public function processList($list, $serialize_as, $imageId = 'image', ?callable $onItemError = null)
     {
         $items = [];
         foreach($list->getItems() as $item)
         {
-            $new;
-            if($serialize_as)
-            {
-                $new = $this->dataObjectProcessor->buildOutputDataArray(
-                    $item,
-                    $serialize_as
-                );
-            }
-            else
-            {
-                $new = $item->getData();
-            }
+            try {
+                $items[] = $this->processItem($item, $serialize_as, $imageId);
+            } catch (\Throwable $e) {
+                if ($onItemError === null) {
+                    throw $e;
+                }
 
-            $new['parent_id'] = $item->getParentId();
-            $new['url'] = $item->getProductUrl();
-            $new['category_ids'] = $item->getCategoryIds();
-            $new['store_ids'] = $item->getStoreIds();
-            $new['image_url'] = $this->productHelper->getProductImageUrl($item, $imageId);
-            $this->storeUrlHelper->saveAllStoreUrls($item);
-            $items[] = $new;
+                $onItemError($item->getId(), $e);
+                $items[] = ['id' => $item->getId()];
+            }
         }
 
         return $items;
+    }
+
+    /**
+     * @param $item
+     * @param $serialize_as
+     * @param string $imageId
+     * @return array
+     */
+    private function processItem($item, $serialize_as, $imageId)
+    {
+        if($serialize_as)
+        {
+            $new = $this->dataObjectProcessor->buildOutputDataArray(
+                $item,
+                $serialize_as
+            );
+        }
+        else
+        {
+            $new = $item->getData();
+        }
+
+        $new['parent_id'] = $item->getParentId();
+        $new['url'] = $item->getProductUrl();
+        $new['category_ids'] = $item->getCategoryIds();
+        $new['store_ids'] = $item->getStoreIds();
+        $new['image_url'] = $this->productHelper->getProductImageUrl($item, $imageId);
+        $this->storeUrlHelper->saveAllStoreUrls($item);
+
+        return $new;
     }
 
     public function createResponse($repository, $serialize_as)
